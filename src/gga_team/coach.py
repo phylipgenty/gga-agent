@@ -1,0 +1,356 @@
+"""Background async planner, rule discovery, and sandboxed Python controller runner."""
+from __future__ import annotations
+
+import ast
+import math
+import queue
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from gga.protocol import Action
+
+from .memory import EpisodeMemory
+from .server_client import LocalLLMClient
+
+_SAFE_BUILTINS: dict[str, Any] = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "float": float,
+    "int": int,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+}
+
+_FORBIDDEN_AST_NODES = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.Global,
+    ast.Nonlocal,
+)
+
+_FORBIDDEN_NAMES = frozenset(
+    {
+        "__import__",
+        "__builtins__",
+        "__class__",
+        "__subclasses__",
+        "__globals__",
+        "open",
+        "exec",
+        "eval",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "input",
+    }
+)
+
+
+class SandboxedControllerError(RuntimeError):
+    """Raised when a generated controller violates sandbox rules or fails at runtime."""
+
+
+class SandboxedController:
+    """Compiles and runs a restricted `decide(state) -> dict | None` Python controller."""
+
+    def __init__(self, source: str, timeout_ms: float = 25.0, max_errors: int = 3) -> None:
+        self.source = source
+        self.timeout_s = max(0.002, float(timeout_ms) / 1000.0)
+        self.max_errors = max(1, int(max_errors))
+        self.error_count = 0
+        self.disabled = False
+        self._fn: Callable[[dict[str, Any]], Any] = self._compile(source)
+
+    @classmethod
+    def _validate_ast(cls, tree: ast.AST) -> None:
+        for node in ast.walk(tree):
+            if isinstance(node, _FORBIDDEN_AST_NODES):
+                raise SandboxedControllerError(f"Disallowed syntax: {type(node).__name__}")
+            if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
+                raise SandboxedControllerError(f"Disallowed identifier: {node.id}")
+            if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+                raise SandboxedControllerError(f"Disallowed dunder attribute: {node.attr}")
+
+    def _compile(self, source: str) -> Callable[[dict[str, Any]], Any]:
+        try:
+            tree = ast.parse(source, mode="exec")
+        except SyntaxError as exc:
+            raise SandboxedControllerError(f"Syntax error in controller: {exc}") from exc
+        self._validate_ast(tree)
+        namespace: dict[str, Any] = {
+            "__builtins__": dict(_SAFE_BUILTINS),
+            "math": math,
+        }
+        code = compile(tree, "<gga_coach_controller>", "exec")
+        exec(code, namespace, namespace)  # noqa: S102 - restricted AST + builtins sandbox
+        fn = namespace.get("decide")
+        if not callable(fn):
+            raise SandboxedControllerError("Controller source must define callable decide(state)")
+        return fn
+
+    def decide(self, state: dict[str, Any]) -> Action | None:
+        """Run `decide(state)` under a strict timeout, returning an Action or None."""
+        if self.disabled:
+            return None
+        q: queue.Queue[tuple[Any, BaseException | None]] = queue.Queue(maxsize=1)
+
+        def _run() -> None:
+            try:
+                q.put((self._fn(dict(state)), None))
+            except BaseException as exc:  # noqa: BLE001
+                q.put((None, exc))
+
+        worker = threading.Thread(target=_run, name="gga-controller", daemon=True)
+        worker.start()
+        try:
+            raw, exc = q.get(timeout=self.timeout_s)
+        except queue.Empty:
+            self._record_error()
+            return None
+
+        if exc is not None:
+            self._record_error()
+            return None
+
+        if raw is None:
+            return None
+        if isinstance(raw, Action):
+            return raw
+        if isinstance(raw, dict) and isinstance(raw.get("tool"), str):
+            params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+            meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+            return Action(tool=raw["tool"], params=params, meta={**meta, "source": "coach_controller"})
+        return None
+
+    def _record_error(self) -> None:
+        self.error_count += 1
+        if self.error_count >= self.max_errors:
+            self.disabled = True
+
+
+@dataclass
+class CoachConfig:
+    enabled: bool = True
+    plan_interval_steps: int = 20
+    controller_timeout_ms: float = 25.0
+    max_controller_errors: int = 3
+
+
+def discover_rules_from_info(info: dict[str, Any]) -> dict[str, Any]:
+    """Parse obs.info description/controls into structured opening, movement, and restart hints."""
+    controls = str(info.get("controls", "") or "")
+    description = str(info.get("description", "") or "")
+    combined = f"{description}\n{controls}"
+    low = combined.lower()
+
+    openers: list[dict[str, Any]] = []
+    if re.search(r"click\s+play", low):
+        openers.append({"tool": "click_center"})
+    if "press space" in low:
+        openers.append({"tool": "press_key", "key": "Space"})
+    if "press any key" in low or "press enter" in low:
+        openers.append({"tool": "press_key", "key": "Enter"})
+    if not openers:
+        openers = [
+            {"tool": "press_key", "key": "Space"},
+            {"tool": "press_key", "key": "Enter"},
+            {"tool": "click_center"},
+        ]
+
+    movement_keys: list[str] = []
+    if "arrow" in low:
+        movement_keys = ["ArrowRight", "ArrowUp", "ArrowDown", "ArrowLeft"]
+    elif "wasd" in low:
+        movement_keys = ["d", "w", "s", "a"]
+    else:
+        movement_keys = ["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"]
+
+    uses_mouse_aim = any(p in low for p in ("mouse to aim", "left-click", "right-click", "click a block"))
+    restart_key: str | None = None
+    m = re.search(r"press\s+['\"]?([a-zA-Z0-9]|space|enter)['\"]?\s+to\s+(?:restart|play again)", low)
+    if m:
+        token = m.group(1)
+        restart_key = "Space" if token == "space" else "Enter" if token == "enter" else token.lower()
+
+    return {
+        "openers": openers,
+        "movement_keys": movement_keys,
+        "uses_mouse_aim": uses_mouse_aim,
+        "restart_key": restart_key,
+    }
+
+
+class Coach:
+    """Asynchronous background strategist that discovers game rules and updates controllers."""
+
+    def __init__(
+        self,
+        config: CoachConfig | None = None,
+        client: LocalLLMClient | None = None,
+    ) -> None:
+        self.config = config or CoachConfig()
+        self.client = client
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._generation = 0
+        self._last_scheduled_step = -999
+        self._controller: SandboxedController | None = None
+        self._latest_notes: list[str] = []
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def active_controller(self) -> SandboxedController | None:
+        with self._lock:
+            return self._controller
+
+    def reset(self) -> None:
+        """Stop any running background planner thread and discard episode controller."""
+        with self._lock:
+            self._generation += 1
+            self._stop_event.set()
+            old_thread = self._thread
+            self._thread = None
+            self._controller = None
+            self._latest_notes.clear()
+            self._last_scheduled_step = -999
+            self._stop_event = threading.Event()
+
+        if old_thread is not None and old_thread.is_alive():
+            old_thread.join(timeout=0.05)
+
+    def install_controller(self, source: str, *, generation: int | None = None) -> bool:
+        """Compile and install a sandboxed controller if its generation is still current."""
+        controller = SandboxedController(
+            source,
+            timeout_ms=self.config.controller_timeout_ms,
+            max_errors=self.config.max_controller_errors,
+        )
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return False
+            self._controller = controller
+            return True
+
+    def query_controller(self, state: dict[str, Any]) -> Action | None:
+        """Execute active sandboxed controller if installed and healthy."""
+        with self._lock:
+            controller = self._controller
+        if controller is None or controller.disabled:
+            return None
+        return controller.decide(state)
+
+    def sync_to_memory(self, memory: EpisodeMemory) -> None:
+        """Flush newly produced background notes into episodic memory."""
+        with self._lock:
+            if not self._latest_notes:
+                return
+            notes = list(self._latest_notes)
+            self._latest_notes.clear()
+        for note in notes:
+            memory.add_coach_note(note)
+
+    def maybe_schedule(
+        self,
+        obs: Any,
+        memory: EpisodeMemory,
+        *,
+        custom_task: Callable[[threading.Event], str | None] | None = None,
+    ) -> bool:
+        """Schedule a non-blocking background planning pass when due."""
+        # Synchronous fast rule discovery on step 1 so opening sequence has immediate hints
+        info = getattr(obs, "info", None) or {}
+        if not memory.discovered_rules and info:
+            memory.discovered_rules = discover_rules_from_info(info)
+
+        if not self.config.enabled:
+            return False
+
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            if custom_task is None and (memory.step_count - self._last_scheduled_step) < self.config.plan_interval_steps:
+                return False
+            self._last_scheduled_step = memory.step_count
+            gen = self._generation
+            stop_event = self._stop_event
+            snapshot = {
+                "info": {k: info.get(k) for k in ("title", "genre", "description", "controls", "width", "height")},
+                "memory": memory.summary(),
+                "image": getattr(obs, "image", b"") if (self.client and self.client.enabled) else b"",
+            }
+
+            def _worker() -> None:
+                try:
+                    if stop_event.is_set():
+                        return
+                    if custom_task is not None:
+                        note = custom_task(stop_event)
+                    else:
+                        note = self._plan_once(snapshot, stop_event)
+                    if note and not stop_event.is_set():
+                        with self._lock:
+                            if gen == self._generation:
+                                self._latest_notes.append(note)
+                except Exception:  # noqa: BLE001 - background planner never crashes main agent
+                    return
+
+            self._thread = threading.Thread(target=_worker, name=f"gga-coach-g{gen}", daemon=True)
+            self._thread.start()
+            return True
+
+    def _plan_once(self, snapshot: dict[str, Any], stop_event: threading.Event) -> str | None:
+        """Run one background planning iteration (LLM-backed if enabled, else heuristic)."""
+        if stop_event.is_set():
+            return None
+        info = snapshot["info"]
+        mem = snapshot["memory"]
+
+        if self.client is not None and self.client.enabled:
+            messages = self.client.build_messages(
+                system_prompt=(
+                    "You are the background strategy coach for a Generalist Gaming Agent. "
+                    "Reply in 1-2 concise sentences summarizing the best immediate strategy."
+                ),
+                user_prompt=(
+                    f"Game info: {info}\n"
+                    f"Episode summary: {mem}\n"
+                    "What should the fast actor prioritize next?"
+                ),
+                image_jpeg=snapshot["image"] or None,
+            )
+            reply = self.client.chat_completion_sync(messages, timeout_s=3.0)
+            if reply and not stop_event.is_set():
+                return reply.strip()[:300]
+
+        rules = discover_rules_from_info(info)
+        keys = ", ".join(rules["movement_keys"])
+        return (
+            f"step={mem['step_count']} mode={mem['game_mode']} "
+            f"keys=[{keys}] mouse_aim={rules['uses_mouse_aim']} t={time.monotonic():.1f}"
+        )

@@ -1,0 +1,21 @@
+# Local evaluation suite configuration
+
+agent_path: "src/gga_team/agent.py"
+kaggle_data_dir: "kaggle_data"
+output_dir: "runs/local_eval"
+headless: true
+
+# Default episode length in minutes for fast local sweeps (set null to use games.json defaults)
+minutes: 1.0
+decision_limit_s: 90.0
+game_wall_timeout_s: 240.0
+
+games:
+  - "off_line"
+  - "blarglike"
+  - "asteroid_capitalist"
+  - "cavebots"
+
+seeds:
+  - 42
+  - 1337

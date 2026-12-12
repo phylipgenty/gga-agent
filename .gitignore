@@ -1,0 +1,38 @@
+# Kaggle competition download & local datasets (never commit)
+kaggle_data/
+data/
+assets/
+kit/
+weights/
+models/
+
+# Build & run artifacts
+dist/
+build/
+runs/
+*.egg-info/
+*.mp4
+*.webm
+*.parquet
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

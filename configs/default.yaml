@@ -1,0 +1,45 @@
+# Default runtime configuration for gga_team.Agent
+
+decoding:
+  temperature: 0.0
+  top_p: 1.0
+  max_tokens: 256
+  seed: 42
+
+server:
+  enabled: false
+  base_url: "http://127.0.0.1:8000/v1"
+  model: "default"
+  api_key: "EMPTY"
+  connect_timeout_s: 1.5
+  request_timeout_s: 4.0
+
+cadence:
+  target_step_ms: 200.0
+  active_program_skip_threshold_s: 0.15
+  default_sequence_duration_ms: 400
+  turn_based_tap_hold_ms: 100
+
+perception:
+  downsample_width: 160
+  downsample_height: 90
+  frame_diff_threshold: 1.5
+  ui_region_top_ratio: 0.15
+  ui_change_threshold: 2.0
+
+coach:
+  enabled: true
+  plan_interval_steps: 20
+  controller_timeout_ms: 25.0
+  max_controller_errors: 3
+
+safety:
+  decision_timeout_s: 80.0       # Hard guard below Kaggle's 90s decision limit
+  frozen_frame_limit: 12         # Consecutive identical frames before unsticker fires
+  max_consecutive_refusals: 3
+  max_restart_reopen_attempts: 2
+  unsticker_keys:
+    - "Space"
+    - "Enter"
+    - "r"
+    - "Escape"
