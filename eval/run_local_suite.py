@@ -1,4 +1,4 @@
-"""Run gga_team Agent across local test games and aggregate latency, refusals, and scores."""
+"""Run gga_team Agent across local test games with optional local scoring and video capture."""
 from __future__ import annotations
 
 import argparse
@@ -48,11 +48,17 @@ def run_single_game(
     headless: bool,
     decision_limit_s: float,
     wall_timeout_s: float,
+    scored: bool = True,
+    video_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run one game via `python -m gga.game` and return parsed JSON metrics."""
+    """Run one game via `gga.game` (with optional in-memory local score readers) and parse metrics."""
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
-    extra_paths = [str(kaggle_data_dir.resolve()), str((REPO_ROOT / "src").resolve())]
+    extra_paths = [
+        str(kaggle_data_dir.resolve()),
+        str((REPO_ROOT / "src").resolve()),
+        str(REPO_ROOT.resolve()),
+    ]
     env["PYTHONPATH"] = os.pathsep.join(extra_paths + ([existing_pp] if existing_pp else []))
     env["GGA_SEED"] = str(seed)
     env["GGA_DECISION_LIMIT_S"] = str(decision_limit_s)
@@ -68,18 +74,19 @@ def run_single_game(
     ]
     if minutes is not None:
         game_argv.extend(["--minutes", str(minutes)])
+    if video_dir is not None:
+        video_dir.mkdir(parents=True, exist_ok=True)
+        game_argv.extend(["--video-dir", str(video_dir.resolve())])
 
+    setup_lines = ["import runpy, signal, sys"]
     if os.name == "nt":
         # Kaggle's gga/agent_worker.py evaluates signal.SIGKILL during teardown even on Windows.
-        bootstrap = (
-            "import runpy, signal, sys; "
-            "signal.SIGKILL = getattr(signal, 'SIGKILL', signal.SIGTERM); "
-            f"sys.argv = {game_argv!r}; "
-            "runpy.run_module('gga.game', run_name='__main__')"
-        )
-        cmd = [sys.executable, "-c", bootstrap]
-    else:
-        cmd = [sys.executable, "-m", *game_argv]
+        setup_lines.append("signal.SIGKILL = getattr(signal, 'SIGKILL', signal.SIGTERM)")
+    if scored:
+        setup_lines.append("from eval.score_readers import install_local_readers; install_local_readers()")
+    setup_lines.append(f"sys.argv = {game_argv!r}")
+    setup_lines.append("runpy.run_module('gga.game', run_name='__main__')")
+    cmd = [sys.executable, "-c", "; ".join(setup_lines)]
 
     t0 = time.monotonic()
     try:
@@ -133,6 +140,8 @@ def main() -> None:
     parser.add_argument("--games", nargs="*", default=None, help="Override game list")
     parser.add_argument("--seeds", nargs="*", type=int, default=None, help="Override seed list")
     parser.add_argument("--minutes", type=float, default=None, help="Override episode minutes")
+    parser.add_argument("--no-score", action="store_true", help="Disable local score readers")
+    parser.add_argument("--video", action="store_true", help="Record .webm videos into the run output folder")
     args = parser.parse_args()
 
     cfg = _load_eval_config(REPO_ROOT / args.config)
@@ -150,6 +159,7 @@ def main() -> None:
     for game_id in games:
         for seed in seeds:
             print(f"[eval] Running game={game_id} seed={seed} minutes={minutes} ...", flush=True)
+            vdir = (out_dir / "videos" / f"{game_id}_s{seed}") if args.video else None
             res = run_single_game(
                 game_id=game_id,
                 seed=seed,
@@ -159,20 +169,27 @@ def main() -> None:
                 headless=bool(cfg.get("headless", True)),
                 decision_limit_s=float(cfg.get("decision_limit_s", 90.0)),
                 wall_timeout_s=float(cfg.get("game_wall_timeout_s", 240.0)),
+                scored=not args.no_score,
+                video_dir=vdir,
             )
             results.append(res)
+            reading = res.get("reading") or {}
+            raw_best = reading.get("best_value", reading.get("value"))
             print(
                 f"  -> status={res.get('status')} steps={res.get('steps')} "
                 f"refusals={res.get('action_error_count')} score={res.get('score')} "
-                f"wall={res.get('wall_s')}s",
+                f"raw_best={raw_best} wall={res.get('wall_s')}s",
                 flush=True,
             )
 
+    scored_vals = [float(r["score"]) for r in results if isinstance(r.get("score"), (int, float))]
     summary = {
         "timestamp": stamp,
         "agent": str(agent_path),
+        "scored_mode": not args.no_score,
         "total_runs": len(results),
         "ok_runs": sum(1 for r in results if r.get("status") == "ok"),
+        "mean_score": round(sum(scored_vals) / len(scored_vals), 4) if scored_vals else None,
         "total_refusals": sum(int(r.get("action_error_count", 0) or 0) for r in results),
         "results": results,
     }

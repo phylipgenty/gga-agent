@@ -103,6 +103,11 @@ def test_episode_reset_cancels_coach_thread_and_clears_controller() -> None:
         cancelled.set()
         return "stale note from old episode"
 
+    # Wait briefly if step 1's fast heuristic coach thread is still finishing
+    deadline = time.monotonic() + 1.0
+    while agent.coach.is_running and time.monotonic() < deadline:
+        time.sleep(0.002)
+
     scheduled = agent.coach.maybe_schedule(_obs(0.6), agent.memory, custom_task=_long_coach_task)
     assert scheduled is True
     assert agent.coach.is_running is True
