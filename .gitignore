@@ -1,5 +1,7 @@
 # Kaggle competition download & local datasets (never commit)
 kaggle_data/
+practice_pack/
+gga-practice-pack/
 data/
 assets/
 kit/

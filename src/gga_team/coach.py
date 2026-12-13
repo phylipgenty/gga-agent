@@ -17,6 +17,16 @@ from .memory import EpisodeMemory
 from .perception import Perception
 from .server_client import LocalLLMClient
 
+_MAX_RANGE_ITEMS = 20_000
+
+
+def _safe_range(*args: Any) -> range:
+    r = range(*args)
+    if len(r) > _MAX_RANGE_ITEMS:
+        raise SandboxedControllerError(f"range() size {len(r)} exceeds sandbox limit {_MAX_RANGE_ITEMS}")
+    return r
+
+
 _SAFE_BUILTINS: dict[str, Any] = {
     "abs": abs,
     "all": all,
@@ -30,7 +40,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "list": list,
     "max": max,
     "min": min,
-    "range": range,
+    "range": _safe_range,
     "round": round,
     "set": set,
     "sorted": sorted,
@@ -45,6 +55,11 @@ _FORBIDDEN_AST_NODES = (
     ast.ImportFrom,
     ast.Global,
     ast.Nonlocal,
+    ast.ClassDef,
+    ast.With,
+    ast.AsyncWith,
+    ast.AsyncFor,
+    ast.AsyncFunctionDef,
 )
 
 _FORBIDDEN_NAMES = frozenset(
@@ -54,6 +69,7 @@ _FORBIDDEN_NAMES = frozenset(
         "__class__",
         "__subclasses__",
         "__globals__",
+        "__gga_tick",
         "open",
         "exec",
         "eval",
@@ -65,6 +81,13 @@ _FORBIDDEN_NAMES = frozenset(
         "locals",
         "vars",
         "input",
+        "type",
+        "object",
+        "super",
+        "breakpoint",
+        "memoryview",
+        "bytearray",
+        "BaseException",
     }
 )
 
@@ -73,15 +96,57 @@ class SandboxedControllerError(RuntimeError):
     """Raised when a generated controller violates sandbox rules or fails at runtime."""
 
 
+class _SandboxTimeout(BaseException):
+    """Non-Exception interrupt raised by AST tick guard (cannot be caught by `except Exception`)."""
+
+
+class _LoopGuardTransformer(ast.NodeTransformer):
+    """Injects `__gga_tick()` into every loop and function entry and narrows bare `except:`."""
+
+    @staticmethod
+    def _tick_stmt() -> ast.stmt:
+        return ast.Expr(value=ast.Call(func=ast.Name(id="__gga_tick", ctx=ast.Load()), args=[], keywords=[]))
+
+    def visit_For(self, node: ast.For) -> ast.AST:  # noqa: N802
+        self.generic_visit(node)
+        node.body.insert(0, self._tick_stmt())
+        return node
+
+    def visit_While(self, node: ast.While) -> ast.AST:  # noqa: N802
+        self.generic_visit(node)
+        node.body.insert(0, self._tick_stmt())
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:  # noqa: N802
+        self.generic_visit(node)
+        node.body.insert(0, self._tick_stmt())
+        return node
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:  # noqa: N802
+        self.generic_visit(node)
+        if node.type is None:
+            # Narrow bare `except:` to `except Exception:` so `_SandboxTimeout` always escapes
+            node.type = ast.Name(id="Exception", ctx=ast.Load())
+        return node
+
+
 class SandboxedController:
     """Compiles and runs a restricted `decide(state) -> dict | None` Python controller."""
 
-    def __init__(self, source: str, timeout_ms: float = 25.0, max_errors: int = 3) -> None:
+    def __init__(
+        self,
+        source: str,
+        timeout_ms: float = 25.0,
+        max_errors: int = 3,
+        max_ticks: int = 10_000,
+    ) -> None:
         self.source = source
         self.timeout_s = max(0.002, float(timeout_ms) / 1000.0)
         self.max_errors = max(1, int(max_errors))
+        self.max_ticks = max(100, int(max_ticks))
         self.error_count = 0
         self.disabled = False
+        self._namespace: dict[str, Any] = {}
         self._fn: Callable[[dict[str, Any]], Any] = self._compile(source)
 
     @classmethod
@@ -93,6 +158,10 @@ class SandboxedController:
                 raise SandboxedControllerError(f"Disallowed identifier: {node.id}")
             if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
                 raise SandboxedControllerError(f"Disallowed dunder attribute: {node.attr}")
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+                if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)):
+                    if abs(node.right.value) > 100:
+                        raise SandboxedControllerError("Exponent exceeds sandbox safety limit")
 
     def _compile(self, source: str) -> Callable[[dict[str, Any]], Any]:
         try:
@@ -100,21 +169,38 @@ class SandboxedController:
         except SyntaxError as exc:
             raise SandboxedControllerError(f"Syntax error in controller: {exc}") from exc
         self._validate_ast(tree)
+        guarded = _LoopGuardTransformer().visit(tree)
+        ast.fix_missing_locations(guarded)
+
         namespace: dict[str, Any] = {
             "__builtins__": dict(_SAFE_BUILTINS),
             "math": math,
+            "__gga_tick": lambda: None,
         }
-        code = compile(tree, "<gga_coach_controller>", "exec")
+        code = compile(guarded, "<gga_coach_controller>", "exec")
         exec(code, namespace, namespace)  # noqa: S102 - restricted AST + builtins sandbox
         fn = namespace.get("decide")
         if not callable(fn):
             raise SandboxedControllerError("Controller source must define callable decide(state)")
+        self._namespace = namespace
         return fn
 
     def decide(self, state: dict[str, Any]) -> Action | None:
-        """Run `decide(state)` under a strict timeout, returning an Action or None."""
+        """Run `decide(state)` under AST tick budget + strict wall timeout, leaving no zombie threads."""
         if self.disabled:
             return None
+
+        deadline = time.monotonic() + self.timeout_s
+        ticks = 0
+        max_ticks = self.max_ticks
+
+        def _tick() -> None:
+            nonlocal ticks
+            ticks += 1
+            if ticks > max_ticks or time.monotonic() > deadline:
+                raise _SandboxTimeout("Controller exceeded tick/time budget")
+
+        self._namespace["__gga_tick"] = _tick
         q: queue.Queue[tuple[Any, BaseException | None]] = queue.Queue(maxsize=1)
 
         def _run() -> None:
@@ -126,10 +212,12 @@ class SandboxedController:
         worker = threading.Thread(target=_run, name="gga-controller", daemon=True)
         worker.start()
         try:
-            raw, exc = q.get(timeout=self.timeout_s)
+            raw, exc = q.get(timeout=self.timeout_s + 0.005)
         except queue.Empty:
             self._record_error()
             return None
+
+        worker.join(timeout=0.01)
 
         if exc is not None:
             self._record_error()

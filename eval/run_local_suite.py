@@ -17,6 +17,8 @@ def _load_eval_config(path: Path) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "agent_path": "src/gga_team/agent.py",
         "kaggle_data_dir": "kaggle_data",
+        "practice_pack_dir": None,
+        "as_hidden": False,
         "output_dir": "runs/local_eval",
         "headless": True,
         "minutes": 1.0,
@@ -49,9 +51,11 @@ def run_single_game(
     decision_limit_s: float,
     wall_timeout_s: float,
     scored: bool = True,
+    as_hidden: bool = False,
+    practice_pack_dir: Path | None = None,
     video_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run one game via `gga.game` (with optional in-memory local score readers) and parse metrics."""
+    """Run one game via `gga.game` (with optional practice pack, hidden mode, and local scoring)."""
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
     extra_paths = [
@@ -82,8 +86,16 @@ def run_single_game(
     if os.name == "nt":
         # Kaggle's gga/agent_worker.py evaluates signal.SIGKILL during teardown even on Windows.
         setup_lines.append("signal.SIGKILL = getattr(signal, 'SIGKILL', signal.SIGTERM)")
-    if scored:
-        setup_lines.append("from eval.score_readers import install_local_readers; install_local_readers()")
+    if practice_pack_dir is not None:
+        setup_lines.append(
+            "from eval.practice_pack import configure_practice_pack; "
+            f"configure_practice_pack({str(practice_pack_dir.resolve())!r}, as_hidden={bool(as_hidden)!r})"
+        )
+    else:
+        if scored:
+            setup_lines.append("from eval.score_readers import install_local_readers; install_local_readers()")
+        if as_hidden:
+            setup_lines.append("from eval.practice_pack import apply_hidden_mode; apply_hidden_mode()")
     setup_lines.append(f"sys.argv = {game_argv!r}")
     setup_lines.append("runpy.run_module('gga.game', run_name='__main__')")
     cmd = [sys.executable, "-c", "; ".join(setup_lines)]
@@ -141,13 +153,40 @@ def main() -> None:
     parser.add_argument("--seeds", nargs="*", type=int, default=None, help="Override seed list")
     parser.add_argument("--minutes", type=float, default=None, help="Override episode minutes")
     parser.add_argument("--no-score", action="store_true", help="Disable local score readers")
+    parser.add_argument(
+        "--as-hidden",
+        action="store_true",
+        help="Withhold game_id, title, and genre (published=False) to simulate Kaggle private evaluation",
+    )
+    parser.add_argument(
+        "--practice-pack",
+        type=Path,
+        default=None,
+        help="Path to an external GGA practice pack directory (containing games.json and assets/)",
+    )
     parser.add_argument("--video", action="store_true", help="Record .webm videos into the run output folder")
     args = parser.parse_args()
 
     cfg = _load_eval_config(REPO_ROOT / args.config)
     agent_path = REPO_ROOT / (args.agent or cfg["agent_path"])
     kaggle_data_dir = REPO_ROOT / cfg["kaggle_data_dir"]
-    games = args.games or list(cfg["games"])
+    pack_cfg = args.practice_pack or (Path(cfg["practice_pack_dir"]) if cfg.get("practice_pack_dir") else None)
+    practice_pack_dir = (REPO_ROOT / pack_cfg) if (pack_cfg is not None and not pack_cfg.is_absolute()) else pack_cfg
+    as_hidden = bool(args.as_hidden or cfg.get("as_hidden", False) or practice_pack_dir is not None)
+
+    if args.games == ["all"] and practice_pack_dir is not None:
+        from eval.practice_pack import list_pack_games
+
+        games = list_pack_games(practice_pack_dir)
+    elif args.games:
+        games = list(args.games)
+    elif practice_pack_dir is not None:
+        from eval.practice_pack import list_pack_games
+
+        games = list_pack_games(practice_pack_dir)
+    else:
+        games = list(cfg["games"])
+
     seeds = args.seeds or list(cfg["seeds"])
     minutes = args.minutes if args.minutes is not None else cfg.get("minutes")
 
@@ -158,7 +197,8 @@ def main() -> None:
     results: list[dict[str, Any]] = []
     for game_id in games:
         for seed in seeds:
-            print(f"[eval] Running game={game_id} seed={seed} minutes={minutes} ...", flush=True)
+            mode_tag = " hidden" if as_hidden else ""
+            print(f"[eval] Running game={game_id} seed={seed} minutes={minutes}{mode_tag} ...", flush=True)
             vdir = (out_dir / "videos" / f"{game_id}_s{seed}") if args.video else None
             res = run_single_game(
                 game_id=game_id,
@@ -170,6 +210,8 @@ def main() -> None:
                 decision_limit_s=float(cfg.get("decision_limit_s", 90.0)),
                 wall_timeout_s=float(cfg.get("game_wall_timeout_s", 240.0)),
                 scored=not args.no_score,
+                as_hidden=as_hidden,
+                practice_pack_dir=practice_pack_dir,
                 video_dir=vdir,
             )
             results.append(res)
@@ -187,6 +229,8 @@ def main() -> None:
         "timestamp": stamp,
         "agent": str(agent_path),
         "scored_mode": not args.no_score,
+        "as_hidden": as_hidden,
+        "practice_pack": str(practice_pack_dir) if practice_pack_dir is not None else None,
         "total_runs": len(results),
         "ok_runs": sum(1 for r in results if r.get("status") == "ok"),
         "mean_score": round(sum(scored_vals) / len(scored_vals), 4) if scored_vals else None,

@@ -2,6 +2,8 @@
 
 agent_path: "src/gga_team/agent.py"
 kaggle_data_dir: "kaggle_data"
+practice_pack_dir: null        # e.g. "gga-practice-pack" (auto-enables as_hidden=true)
+as_hidden: false               # true withholds game_id, title, and genre (matches private LB)
 output_dir: "runs/local_eval"
 headless: true
 
