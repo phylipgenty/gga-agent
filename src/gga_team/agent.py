@@ -211,33 +211,41 @@ class Agent:
             self.memory.record_sent(obs.elapsed_s, action.tool, action.params)
             return action
 
-        # 3. Frame diffing, HUD change detection, and frozen-screen tracking
-        perc = self.perception.analyze(obs)
+        # 3. Frame diffing, motion/entity tracking, HUD change & button candidate detection
+        perc = self.perception.analyze(obs, detect_buttons=not self.memory.opened)
         if perc.is_frozen:
             self.memory.frozen_streak += 1
         else:
             self.memory.frozen_streak = 0
 
-        # 4. Ingest feedback from obs.last_action (refusals, drops, ineffective keys/clicks)
+        # 4. Ingest feedback from obs.last_action (refusals, drops, empirical action effects)
         self.memory.record_outcome(
             obs.last_action,
             frame_diff=perc.frame_diff,
             diff_threshold=self.perception.frame_diff_threshold,
+            motion_vector=perc.motion_vector,
+            ui_changed=perc.ui_changed,
+            scene_changed=perc.scene_changed,
         )
 
         # Refine mode using observed intra-step dynamics
         mode = self.router.classify_mode(obs, intra_step_diff=perc.intra_step_diff)
         self.memory.game_mode = mode.value
 
-        # 5. Sync and schedule background Coach (non-blocking)
+        # 5. Sync and schedule background Coach (replan immediately on major scene transitions)
         self.coach.sync_to_memory(self.memory)
-        self.coach.maybe_schedule(obs, self.memory)
+        self.coach.maybe_schedule(obs, self.memory, force=perc.scene_changed)
 
         width, height = viewport_from_obs_or_tools(obs, tools)
 
         # 6. Frozen-screen unsticker override
         if self.unsticker.should_trigger(self.memory):
-            action = self.unsticker.next_action(self.memory, width, height)
+            action = self.unsticker.next_action(
+                self.memory,
+                width,
+                height,
+                button_candidates=perc.button_candidates,
+            )
         else:
             action = self.actor.act(
                 obs=obs,

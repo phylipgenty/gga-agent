@@ -249,19 +249,40 @@ class FrozenScreenUnsticker:
     def should_trigger(self, memory: EpisodeMemory) -> bool:
         return memory.frozen_streak >= self.config.frozen_frame_limit
 
-    def next_action(self, memory: EpisodeMemory, width: int, height: int) -> Action:
-        """Cycle through safe key presses and center/button clicks, skipping dead actions."""
+    def next_action(
+        self,
+        memory: EpisodeMemory,
+        width: int,
+        height: int,
+        *,
+        button_candidates: list[tuple[int, int]] | None = None,
+    ) -> Action:
+        """Cycle through Coach menu click, discovered UI buttons, and safe recovery keys."""
         candidates: list[Action] = []
-        # Include any discovered restart/start key from Coach first
+
+        # 1. Coach-identified menu/retry click first if available and not dead
+        if memory.coach_menu_click is not None:
+            cx, cy = clamp_point(memory.coach_menu_click[0], memory.coach_menu_click[1], width, height)
+            if not memory.is_dead_click(cx, cy):
+                candidates.append(Action("click", {"x": cx, "y": cy, "button": "left"}, {"safety": "unsticker"}))
+
+        # 2. Discovered restart/start key from Coach or obs.info
         restart_key = memory.discovered_rules.get("restart_key")
         if isinstance(restart_key, str) and is_valid_key(restart_key) and not memory.is_dead_key(restart_key):
             candidates.append(Action("press_key", {"key": restart_key, "hold_ms": 100}, {"safety": "unsticker"}))
 
+        # 3. Vision-detected high-contrast interior button candidates
+        for bx, by in (button_candidates or ())[:3]:
+            x, y = clamp_point(bx, by, width, height)
+            if not memory.is_dead_click(x, y):
+                candidates.append(Action("click", {"x": x, "y": y, "button": "left"}, {"safety": "unsticker"}))
+
+        # 4. Standard unsticker keys
         for key in self.config.unsticker_keys:
             if is_valid_key(key) and not memory.is_dead_key(key):
                 candidates.append(Action("press_key", {"key": key, "hold_ms": 100}, {"safety": "unsticker"}))
 
-        # Common Play / Retry button locations: center, lower-center, slightly above center
+        # 5. Common Play / Retry button locations: center, lower-center, slightly above center
         for rx, ry in ((0.5, 0.5), (0.5, 0.62), (0.5, 0.38)):
             x, y = clamp_point(width * rx, height * ry, width, height)
             if not memory.is_dead_click(x, y):
