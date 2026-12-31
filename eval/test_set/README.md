@@ -11,7 +11,7 @@ Sources, licences and what testing found: the test-set document in Divin's works
 | `gga_eval/runner.py` | Runs in the notebook: serves the agent, starts the gateway, times the model, writes the report |
 | `gga_eval/recorder.py` | Keeps each action, the agent's notes and a screenshot every 10 s, for dev games only |
 | `patches/` | Experiments: changes to the baseline agent that can be switched on and off |
-| `cells/` | Whole notebook cells to paste, one per experiment (`exp1_turns.py`, `exp2_feedback.py`). They stop early when the model loads too slowly |
+| `cells/` | Whole notebook cells to paste, one per experiment (`exp1_turns.py`, `exp2_feedback.py`, `exp3_coach_move.py`, `exp4_stuck.py`). They stop early when the model loads too slowly |
 | `gga_eval/play.py` | Runs in its own process: the gateway, pointed at our games |
 
 ## On Kaggle
