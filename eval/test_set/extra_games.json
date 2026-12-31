@@ -1,0 +1,217 @@
+{
+  "comment": "LittleJS Arcade games added to the GGA Practice Pack. hooks: [file under web_build, [[anchor, replacement], ...]]; each anchor must occur exactly once. References are rough guesses until a human plays them.",
+  "source": {
+    "repo": "https://github.com/KilledByAPixel/LittleJSArcade",
+    "commit": "d9d874adc8e898d31b7d6689c9c25974e191d983",
+    "license": "MIT"
+  },
+  "pack": {
+    "comment": "Changes to the GGA Practice Pack. exclude: game -> why. patches: game -> [[file ending, anchor, replacement], ...]. rescore: game -> its new brief, metric and reader.",
+    "exclude": {
+      "pulsegrid": "Timed by the Web Audio clock, which the harness does not control; with no sound device the song never advances, so every agent scores 0."
+    },
+    "patches": {
+      "a_dark_room": [
+        [
+          "script/scoring.js",
+          "Ship.getMaxHull() * 50",
+          "(Ship.getMaxHull() || 0) * 50"
+        ]
+      ],
+      "bounce_back": [
+        [
+          "web_build/gameEngine.js",
+          "this.Set(scale,y=0)",
+          "this.Set(scale,0)"
+        ]
+      ]
+    },
+    "rescore": {
+      "elematter": {
+        "why": "The pack counts the wave reached, and 'Send Next' calls waves early, so clicking it 20 times scored full marks with no defence.",
+        "description": "Tower defense: build and upgrade elemental towers along the path so enemies never reach the end. Score is the number of waves completely cleared while you still have lives.",
+        "metric": "waves_cleared",
+        "anchor": "g.init();</script>",
+        "with": "g.init();@READER@</script>",
+        "body": "if (typeof g === 'undefined' || !g.play) return {state:'loading', value:0}; const p = g.play; if (p.lives <= 0) return {state:'terminal', value:0}; const left = p.enemies.collection.map(e => e.wave).concat(p.activeWaves.collection.map(w => w.num)); return {state:'playing', value: Math.min(p.wave, ...left)};"
+      }
+    },
+    "patches_why": {
+      "a_dark_room": "The score formula uses a ship that does not exist yet, so it was always not a number.",
+      "bounce_back": "A click exactly on the player (the centre of the screen) crashed the game for good: an undeclared variable."
+    }
+  },
+  "games": {
+    "jumpman": {
+      "title": "Jumpman",
+      "genre": "Platformer",
+      "file": "jumpman",
+      "set": "heldout",
+      "description": "Run and jump through a side-scrolling level, stomp enemies, avoid pits, collect coins and reach the castle flag. Score is the best single attempt: distance along the level (200 at the flag) plus 10 per coin.",
+      "controls": "Click PLAY to start. Arrow keys or WASD run; Space, Up or Z jumps (hold for a higher jump); hold Shift or X to run fast. After dying the level restarts.",
+      "scoring": {
+        "metric": "distance_plus_coins",
+        "direction": "maximize",
+        "reference": 450,
+        "floor": 2,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "if (typeof player === 'undefined' || !player) return {state:'loading', value:0}; const x = player.pos.x; const d = player.won ? 200 : x < 214 ? Math.max(0, Math.min(199, Math.floor(x))) : 0; return {state:'playing', value: d + 10 * coinsCollected};"
+    },
+    "micro_racer": {
+      "title": "Micro Racer",
+      "genre": "Racing",
+      "file": "microRacer",
+      "set": "heldout",
+      "description": "Top-down race of 3 laps against 3 computer cars on a winding track. Score is your best finishing time in seconds; lower is better, and only finished races count.",
+      "controls": "Click PLAY to start and wait for the countdown. Arrow keys or WASD steer and throttle; Space drifts; drive over pickups for a speed boost. R restarts the race.",
+      "scoring": {
+        "metric": "race_seconds",
+        "direction": "minimize",
+        "reference": 60,
+        "provisional": true
+      },
+      "aggregation": "min",
+      "hooks": [
+        [
+          "this.finishTime = raceTime;",
+          "this.finishTime = raceTime; if (this.isPlayer) globalThis.__ggaBest = Math.min(globalThis.__ggaBest ?? 1e9, raceTime);"
+        ],
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "const b = globalThis.__ggaBest; return b == null ? {state:'menu', value:0, best_value:null, best_aggregation:'min'} : {state:'playing', value:b, best_value:b, best_aggregation:'min'};"
+    },
+    "orbitswarm": {
+      "title": "OrbitSwarm",
+      "genre": "Strategy",
+      "file": "orbitswarm",
+      "set": "dev",
+      "description": "Real-time strategy: your planets build ships; send them to capture neutral and enemy planets before the rival does. Score is the largest share of all planets you owned at once, in percent (beating the rival counts as 100), and counts half on Easy, three quarters on Medium and in full on Hard.",
+      "controls": "Click EASY, MEDIUM or HARD to start. Press on one of your planets, drag to a target planet and release to send ships. Keys 1 to 4 choose how many ships to send (10, 25, 50 or 100 percent). After a battle, click or press Space to continue.",
+      "scoring": {
+        "metric": "weighted_planet_share",
+        "direction": "maximize",
+        "reference": 100,
+        "floor": 7,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "if (typeof planets === 'undefined' || !planets.length) return {state:'menu', value:0}; const w = {easy:.5, medium:.75, hard:1}[difficulty]; if (gameOver === 1) return {state:'terminal', value:100 * w}; return {state:'playing', value: Math.round(100 * w * planets.filter(p => p.owner === OWNER_PLAYER).length / planets.length)};"
+    },
+    "sokoban": {
+      "title": "Sokoban",
+      "genre": "Puzzle",
+      "file": "sokoban",
+      "set": "dev",
+      "description": "Push every box onto a target square to complete each level. Boxes can be pushed but not pulled. Score is the number of different levels solved; skipped levels do not count.",
+      "controls": "Click PLAY to start. Arrow keys or WASD move one square and push boxes; Z undoes a move; R restarts the level.",
+      "scoring": {
+        "metric": "levels_solved",
+        "direction": "maximize",
+        "reference": 5,
+        "floor": 0,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "levelComplete = true;",
+          "levelComplete = true; (globalThis.__ggaSolved ??= new Set()).add(currentLevel);"
+        ],
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "return {state:'playing', value: globalThis.__ggaSolved ? globalThis.__ggaSolved.size : 0};"
+    },
+    "missile_defense": {
+      "title": "Missile Defense",
+      "genre": "Action",
+      "file": "missileDefense",
+      "set": "dev",
+      "description": "Missiles fall on your cities: shoot explosions into their path so they blow up before landing. Score is the in-game score; maximize it.",
+      "controls": "Click PLAY to start. Click anywhere in the sky to fire a missile that explodes there; aim ahead of falling missiles. When all cities are lost, click to play again.",
+      "scoring": {
+        "metric": "score",
+        "direction": "maximize",
+        "reference": 10000,
+        "floor": 0,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "        aiMode = !aiMode;",
+          "        aiMode = false;"
+        ],
+        [
+          "document.getElementById('wrap'));\n</script>",
+          "document.getElementById('wrap'));\n@READER@\n</script>"
+        ]
+      ],
+      "body": "if (typeof score !== 'number') return {state:'loading', value:0}; return {state: gameOver ? 'terminal' : 'playing', value: score, details:{admin_mode: !!aiMode}};"
+    },
+    "wulfstein": {
+      "title": "Wulfstein",
+      "genre": "Shooter",
+      "file": "wulfstein",
+      "set": "dev",
+      "description": "First-person shooter in a castle maze: find and defeat the guards, then reach the exit. Score is the most guards defeated in one attempt.",
+      "controls": "Click PLAY to start. Up and Down arrows (or W and S) walk; Left and Right arrows (or A and D) turn; moving the mouse also turns the view; click to shoot. After dying click RETRY.",
+      "scoring": {
+        "metric": "guards",
+        "direction": "maximize",
+        "reference": 10,
+        "floor": 0,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "    let input = keyDirection();\n    const stick0",
+          "    let input = keyDirection();\n    if (input.x) { playerAngle += input.x * .04; input = vec2(0, input.y); }\n    const stick0"
+        ],
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "return {state:'playing', value: typeof kills === 'number' ? kills : 0};",
+      "why_changed": "Upstream turns only with a captured mouse. The harness moves an absolute pointer that stops at the screen edge, so the view could swing but never turn around. Left and Right now turn instead of sidestepping."
+    },
+    "froggit": {
+      "title": "Froggit",
+      "genre": "Action",
+      "file": "froggit",
+      "set": "dev",
+      "description": "Guide a frog across a busy road and a river of moving logs to the home bays. Score is the in-game score; maximize it.",
+      "controls": "Click PLAY to start. Arrow keys or WASD hop one square. After losing every life, click to play again.",
+      "scoring": {
+        "metric": "score",
+        "direction": "maximize",
+        "reference": 3000,
+        "floor": 0,
+        "provisional": true
+      },
+      "hooks": [
+        [
+          "gameRender, gameRenderPost);",
+          "gameRender, gameRenderPost);\n@READER@"
+        ]
+      ],
+      "body": "return {state:'playing', value: typeof score === 'number' ? score : 0};"
+    }
+  }
+}
